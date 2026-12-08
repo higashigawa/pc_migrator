@@ -21,6 +21,7 @@ PC移行ツール  -  旧PCで「退避」、新PCで「復元」
     settings/certs/*     … 個人証明書（PFX はパスワード保護）
     settings/taskband.reg / files/Taskbar/ … タスクバーのピン留め
     files/StickyNotes/   … 付箋（plum.sqlite）
+    settings/zones.json / settings/proxy.json … インターネットオプションのサイト登録・プロキシ
 """
 from __future__ import annotations
 
@@ -49,12 +50,18 @@ if IS_WIN:
     from ctypes import wintypes
 
 APP_NAME = "PC移行ツール"
-APP_VER = "1.0.0"
+APP_VER = "1.0.2"
 MANIFEST = "manifest.json"
 CHUNK = 4 * 1024 * 1024
 NO_WINDOW = 0x08000000 if IS_WIN else 0
 
 # ファイル属性
+ATTR_READONLY = 0x1
+ATTR_HIDDEN = 0x2
+ATTR_SYSTEM = 0x4
+ATTR_ARCHIVE = 0x20
+ATTR_NORMAL = 0x80
+KEEP_ATTRS = ATTR_READONLY | ATTR_HIDDEN | ATTR_SYSTEM | ATTR_ARCHIVE
 ATTR_REPARSE = 0x400
 ATTR_OFFLINE = 0x1000
 ATTR_RECALL_ON_OPEN = 0x40000
@@ -82,6 +89,13 @@ STICKY_EXE = "Microsoft.Notes.exe"
 TASKBAR_DIR = r"%APPDATA%\Microsoft\Internet Explorer\Quick Launch\User Pinned\TaskBar"
 TASKBAND_KEY = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\Taskband"
 
+INET_KEY = r"Software\Microsoft\Windows\CurrentVersion\Internet Settings"
+ZONEMAP_KEY = INET_KEY + r"\ZoneMap"
+POL_INET_KEY = r"Software\Policies\Microsoft\Windows\CurrentVersion\Internet Settings"
+ZONE_NAMES = {1: "ローカルイントラネット", 2: "信頼済みサイト"}
+ZONE_FLAGS = ("IntranetName", "UNCAsIntranet", "AutoDetect", "ProxyBypass")
+PROXY_VALUES = ("ProxyEnable", "ProxyServer", "ProxyOverride", "AutoConfigURL")
+
 CHROMIUM = [
     ("Chrome", r"%LOCALAPPDATA%\Google\Chrome\User Data", "chrome.exe"),
     ("Edge", r"%LOCALAPPDATA%\Microsoft\Edge\User Data", "msedge.exe"),
@@ -98,6 +112,8 @@ RESTORE_CATS = [
     ("netdrives", "ネットワークドライブ"),
     ("wifi", "Wi-Fi プロファイル"),
     ("env", "ユーザー環境変数（既存は上書きせず、Path は追記）"),
+    ("zones", "ローカルイントラネット・信頼済みサイトのサイト"),
+    ("proxy", "プロキシ設定（現在の設定は置き換え）"),
     ("sticky", "付箋（既存はバックアップして置換）"),
     ("certs", "個人証明書（PFX をインポート）"),
     ("taskbar", "タスクバーのピン留め（最後にエクスプローラーを再起動）"),
@@ -116,6 +132,8 @@ CHECKLIST = [
     "Outlook のアカウント設定と PST の再接続（ファイル → 開く/エクスポート → Outlook データファイルを開く）",
     "証明書: 秘密鍵をエクスポートできないもの（TPM 保護・Intune/SCEP 配布など）は再発行",
     "VPN クライアント・資格情報マネージャー",
+    "WinHTTP プロキシ（システム全体・要管理者）: report の内容を見て必要なら netsh winhttp で設定",
+    "GPO で配布されているサイト登録・プロキシは、新PCがドメイン参加すれば自動で適用される",
     "タスクバーのピン留めの表示確認（アプリ未インストールだとアイコンが欠ける）",
     "スタートメニューのピン留め / 既定のアプリ",
     "退避データ（特に Wi-Fi キー・PST）は作業後に削除、または暗号化ドライブで保管",
@@ -156,6 +174,19 @@ def lp(path: str) -> str:
     if path.startswith("\\\\"):
         return "\\\\?\\UNC\\" + path[2:]
     return "\\\\?\\" + path
+
+
+def set_attrs(path: str, attrs: int) -> bool:
+    """ファイル/フォルダの属性を設定（隠し・システム・読み取り専用・アーカイブ）"""
+    if not IS_WIN:
+        return True
+    try:
+        f = ctypes.windll.kernel32.SetFileAttributesW
+        f.argtypes = [wintypes.LPCWSTR, wintypes.DWORD]
+        f.restype = wintypes.BOOL
+        return bool(f(lp(path), attrs or ATTR_NORMAL))
+    except Exception:  # noqa: BLE001
+        return False
 
 
 def norm(p: str) -> str:
@@ -540,6 +571,149 @@ def import_certs(src_dir, lst, pw, rep):
             rep.log(f"⚠ 証明書インポート失敗: {name}  {err.splitlines()[0][:150] if err else ''}")
 
 
+# ------------------------------------------- インターネットオプション
+def notify_inet_change():
+    """WinINet に設定変更を通知（ブラウザ・アプリに即時反映）"""
+    try:
+        f = ctypes.windll.wininet.InternetSetOptionW
+        f.argtypes = [ctypes.c_void_p, wintypes.DWORD, ctypes.c_void_p, wintypes.DWORD]
+        f(None, 39, None, 0)  # INTERNET_OPTION_SETTINGS_CHANGED
+        f(None, 37, None, 0)  # INTERNET_OPTION_REFRESH
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def zone_site_label(e, scheme) -> str:
+    if e["key"].startswith("Ranges\\"):
+        host = e.get("range", "?")
+    else:
+        host = ".".join(reversed(e["parts"]))
+    return f"{scheme}://{host}"
+
+
+def zone_sites() -> dict:
+    """HKCU の ZoneMap（Domains / Ranges）からゾーン 1・2 の登録を取得"""
+    H = winreg.HKEY_CURRENT_USER
+    entries = []
+
+    def walk(rel, parts):
+        v = reg_values(H, ZONEMAP_KEY + "\\" + rel)
+        zones = {n: val for n, (val, t) in v.items()
+                 if t == winreg.REG_DWORD and val in ZONE_NAMES}
+        if zones:
+            e = {"key": rel, "parts": parts, "values": zones}
+            if ":Range" in v:
+                e["range"] = str(v[":Range"][0])
+            entries.append(e)
+        for sub in reg_subkeys(H, ZONEMAP_KEY + "\\" + rel):
+            walk(rel + "\\" + sub, parts + [sub])
+
+    for top in ("Domains", "Ranges"):
+        for sub in reg_subkeys(H, ZONEMAP_KEY + "\\" + top):
+            walk(top + "\\" + sub, [sub])
+
+    flags = {n: val for n, (val, t) in reg_values(H, ZONEMAP_KEY).items()
+             if n in ZONE_FLAGS and t == winreg.REG_DWORD}
+    policy = []
+    for root, scope in ((winreg.HKEY_LOCAL_MACHINE, "HKLM"), (H, "HKCU")):
+        for site, (val, _t) in reg_values(root, POL_INET_KEY + r"\ZoneMapKey").items():
+            policy.append({"site": site, "zone": str(val), "scope": scope})
+    return {"entries": entries, "flags": flags, "policy": policy}
+
+
+def restore_zones(data, rep):
+    rep.status("サイトのゾーン登録を復元中…")
+    H = winreg.HKEY_CURRENT_USER
+    rbase = ZONEMAP_KEY + r"\Ranges"
+    ranges = {}
+    for sub in reg_subkeys(H, rbase):
+        ranges[str(rv(reg_values(H, rbase + "\\" + sub), ":Range")).lower()] = sub
+    for e in data.get("entries", []):
+        if e["key"].startswith("Ranges\\"):
+            r = e.get("range", "")
+            sub = ranges.get(r.lower())
+            if not sub:  # 既存の Range 番号と衝突しない名前を採番
+                names = {x.lower() for x in reg_subkeys(H, rbase)}
+                i = 1
+                while f"range{i}" in names:
+                    i += 1
+                sub = f"Range{i}"
+                ranges[r.lower()] = sub
+            key = rbase + "\\" + sub
+        else:
+            key = ZONEMAP_KEY + "\\" + e["key"]
+        with winreg.CreateKeyEx(H, key, 0, winreg.KEY_WRITE) as k:
+            if e.get("range"):
+                winreg.SetValueEx(k, ":Range", 0, winreg.REG_SZ, e["range"])
+            for scheme, zone in e["values"].items():
+                winreg.SetValueEx(k, scheme, 0, winreg.REG_DWORD, int(zone))
+                rep.log(f"{ZONE_NAMES.get(int(zone), zone)}: {zone_site_label(e, scheme)}")
+    if data.get("flags"):
+        with winreg.CreateKeyEx(H, ZONEMAP_KEY, 0, winreg.KEY_WRITE) as k:
+            for n, v in data["flags"].items():
+                winreg.SetValueEx(k, n, 0, winreg.REG_DWORD, int(v))
+        rep.log(f"イントラネット判定の設定: {data['flags']}")
+    if data.get("policy"):
+        rep.log(f"※ 元PCには GPO 配布のサイト {len(data['policy'])} 件がありました（復元対象外、GPO で適用）")
+    notify_inet_change()
+
+
+def proxy_settings() -> dict:
+    H = winreg.HKEY_CURRENT_USER
+    v = reg_values(H, INET_KEY)
+    vals = {n: {"value": v[n][0], "type": v[n][1]} for n in PROXY_VALUES if n in v}
+    res = {"values": vals}
+    dcs = reg_values(H, INET_KEY + r"\Connections").get("DefaultConnectionSettings")
+    if dcs and dcs[1] == winreg.REG_BINARY and isinstance(dcs[0], bytes):
+        res["dcs"] = base64.b64encode(dcs[0]).decode("ascii")
+        res["autodetect"] = len(dcs[0]) > 8 and bool(dcs[0][8] & 0x08)
+    pol = {}
+    for root, scope in ((winreg.HKEY_LOCAL_MACHINE, "HKLM"), (H, "HKCU")):
+        for n, (val, _t) in reg_values(root, POL_INET_KEY).items():
+            if n in PROXY_VALUES or n == "ProxySettingsPerUser":
+                pol[f"{scope}:{n}"] = str(val)
+    res["policy"] = pol
+    _rc, out = run_cmd(["netsh", "winhttp", "show", "proxy"])
+    res["winhttp"] = out
+    return res
+
+
+def proxy_summary(d) -> list[str]:
+    v = {n: x["value"] for n, x in d.get("values", {}).items()}
+    lines = [
+        f"自動検出: {'オン' if d.get('autodetect') else 'オフ'}",
+        f"セットアップスクリプト(PAC): {v.get('AutoConfigURL') or '(なし)'}",
+        f"プロキシサーバー: {'使用する' if v.get('ProxyEnable') else '使用しない'}  {v.get('ProxyServer', '')}",
+        f"例外: {v.get('ProxyOverride') or '(なし)'}",
+    ]
+    return lines
+
+
+def restore_proxy(d, rep):
+    rep.status("プロキシ設定を復元中…")
+    H = winreg.HKEY_CURRENT_USER
+    before = proxy_settings()
+    rep.log("変更前のプロキシ設定: " + " / ".join(proxy_summary(before)))
+    with winreg.CreateKeyEx(H, INET_KEY, 0, winreg.KEY_READ | winreg.KEY_WRITE) as k:
+        for n in PROXY_VALUES:
+            if n in d.get("values", {}):
+                x = d["values"][n]
+                winreg.SetValueEx(k, n, 0, x["type"], x["value"])
+            elif n != "ProxyEnable":
+                try:
+                    winreg.DeleteValue(k, n)  # 元PCで未設定の値は消す（PAC の残骸など）
+                except OSError:
+                    pass
+    if d.get("dcs"):
+        with winreg.CreateKeyEx(H, INET_KEY + r"\Connections", 0, winreg.KEY_WRITE) as k:
+            winreg.SetValueEx(k, "DefaultConnectionSettings", 0, winreg.REG_BINARY,
+                              base64.b64decode(d["dcs"]))
+    notify_inet_change()
+    rep.log("プロキシ設定を復元: " + " / ".join(proxy_summary(d)))
+    if d.get("policy"):
+        rep.log(f"※ 元PCではポリシーでプロキシが管理されていました: {d['policy']}")
+
+
 # ----------------------------------------------------------------- engine
 class Reporter:
     def __init__(self, q: queue.Queue):
@@ -563,6 +737,8 @@ class Copier:
         self.rep, self.cancel, self.skip_cloud = rep, cancel, skip_cloud
         self.total = self.done = 0
         self.files = self.skipped = self.cloud = 0
+        self.hidden = 0  # 隠し/システム属性のファイル数（measure 時に計数）
+        self.dir_attrs: dict[str, int] = {}  # 隠し等の属性を持つサブフォルダ
         self.errors: list[str] = []
         self._t = 0.0
 
@@ -576,7 +752,7 @@ class Copier:
             self._t = t
             self.rep.progress(self.done, self.total)
 
-    def walk(self, root, record_errors):
+    def walk(self, root, record_errors, dirs: list | None = None):
         stack = [root]
         while stack:
             self.check()
@@ -600,6 +776,10 @@ class Copier:
                 if attrs & ATTR_REPARSE and getattr(st, "st_reparse_tag", 0) in LINK_TAGS:
                     continue  # 「My Music」等のジャンクションは辿らない
                 if stat.S_ISDIR(st.st_mode):
+                    if dirs is not None:
+                        dirs.append(full)
+                    if attrs & KEEP_ATTRS & ~ATTR_ARCHIVE:
+                        self.dir_attrs[full] = attrs & KEEP_ATTRS
                     stack.append(full)
                 elif stat.S_ISREG(st.st_mode) and e.name.lower() not in SKIP_FILES:
                     yield full, st, bool(attrs & CLOUD_ATTRS)
@@ -615,6 +795,8 @@ class Copier:
             if cloud and self.skip_cloud:
                 self.cloud += 1
                 continue
+            if getattr(st, "st_file_attributes", 0) & (ATTR_HIDDEN | ATTR_SYSTEM):
+                self.hidden += 1
             total += st.st_size
         return total
 
@@ -644,6 +826,8 @@ class Copier:
                 return False
             os.makedirs(lp(os.path.dirname(dst)), exist_ok=True)
             tmp = dst + ".pcm_part"
+            if os.path.exists(lp(tmp)):
+                set_attrs(tmp, ATTR_NORMAL)
             try:
                 with open(lp(src), "rb") as fs, open(lp(tmp), "wb") as fd:
                     while True:
@@ -656,7 +840,9 @@ class Copier:
                         self.tick()
                 shutil.copystat(lp(src), lp(tmp))
                 if os.path.exists(lp(dst)):
-                    os.chmod(lp(dst), stat.S_IWRITE)
+                    # 隠し・システム・読み取り専用のままだと置換に失敗するため一旦解除
+                    if not set_attrs(dst, ATTR_NORMAL):
+                        os.chmod(lp(dst), stat.S_IWRITE)
                 os.replace(lp(tmp), lp(dst))
             except BaseException:
                 try:
@@ -664,6 +850,9 @@ class Copier:
                 except OSError:
                     pass
                 raise
+            attrs = getattr(st, "st_file_attributes", 0) & KEEP_ATTRS
+            if attrs & ~ATTR_ARCHIVE and not set_attrs(dst, attrs):
+                self.errors.append(f"[属性設定失敗] {dst}")
             self.files += 1
             return True
         except Cancelled:
@@ -674,12 +863,32 @@ class Copier:
 
     def copy_tree(self, src, dst, policy="always"):
         n = b = 0
-        for full, st, cloud in self.walk(src, False):
+        dirs: list[str] = []
+        for full, st, cloud in self.walk(src, False, dirs):
             if cloud and self.skip_cloud:
                 continue
             if self.copy_file(full, os.path.join(dst, os.path.relpath(full, src)), st, policy):
                 n += 1
                 b += st.st_size
+        # 空フォルダも含めてフォルダ構成をそのまま作成
+        made = 0
+        for d in dirs:
+            target = os.path.join(dst, os.path.relpath(d, src))
+            if not os.path.isdir(lp(target)):
+                try:
+                    os.makedirs(lp(target), exist_ok=True)
+                    made += 1
+                except OSError as e:
+                    self.errors.append(f"[フォルダ作成失敗] {target}: {e.strerror or e}")
+        self.dirs_total = getattr(self, "dirs_total", 0) + len(dirs)
+        self.empty_dirs = getattr(self, "empty_dirs", 0) + made
+        # 隠しフォルダ等の属性を付与（中身のコピー後に行う）
+        for d, attrs in list(self.dir_attrs.items()):
+            if is_under(d, src):
+                target = os.path.join(dst, os.path.relpath(d, src))
+                if os.path.isdir(lp(target)):
+                    set_attrs(target, attrs)
+                del self.dir_attrs[d]
         return n, b
 
 
@@ -776,7 +985,7 @@ def do_backup(opt, rep: Reporter, cancel: threading.Event) -> str:
     free = shutil.disk_usage(dest).free
     if cp.total > free - 256 * 1024 * 1024:
         raise RuntimeError(f"保存先の空き容量が不足しています（必要 {fmt_size(cp.total)} / 空き {fmt_size(free)}）")
-    rep.log(f"合計 {fmt_size(cp.total)}（空き {fmt_size(free)}）")
+    rep.log(f"合計 {fmt_size(cp.total)}（空き {fmt_size(free)}、うち隠し/システムファイル {cp.hidden:,} 件）")
 
     root = os.path.join(dest, f"PCMigrate_{info['computer']}_{info['user']}_{now_stamp()}")
     os.makedirs(root)
@@ -832,6 +1041,16 @@ def do_backup(opt, rep: Reporter, cancel: threading.Event) -> str:
             apps = installed_apps()
             save("apps", "settings/apps.json", apps)
             rep.log(f"インストール済みアプリ: {len(apps)} 件")
+
+        if opt["zones"]:
+            zs = zone_sites()
+            save("zones", "settings/zones.json", zs)
+            rep.log(f"サイトのゾーン登録: {len(zs['entries'])} 件（GPO 配布 {len(zs['policy'])} 件）")
+
+        if opt["proxy"]:
+            px = proxy_settings()
+            save("proxy", "settings/proxy.json", px)
+            rep.log("プロキシ: " + " / ".join(proxy_summary(px)))
 
         if opt["sticky"]:
             if is_running(STICKY_EXE):
@@ -902,6 +1121,9 @@ def write_backup_report(path, man, stats, cp: Copier, sdata):
     for e in it.get("user_folders", {}).values():
         if e.get("skipped"):
             a(f"  {e['label']}: 除外（{e['skipped']}）  {e['source']}")
+    a(f"  ※ 隠し/システムファイル {cp.hidden:,} 件を含む（属性も保持）")
+    a(f"  ※ フォルダ {getattr(cp, 'dirs_total', 0):,} 個（うち空フォルダ {getattr(cp, 'empty_dirs', 0):,} 個）を作成")
+    a("  ※ ジャンクション（ドキュメント内の My Music 等）はリンクのため対象外")
     if cp.cloud:
         a(f"  ※ クラウドのみ（未ダウンロード）のファイル {cp.cloud:,} 件は除外")
 
@@ -946,6 +1168,34 @@ def write_backup_report(path, man, stats, cp: Copier, sdata):
         a(f"■ インストール済みアプリ（{len(sdata['apps'])} 件）")
         for x in sdata["apps"]:
             a(f"  {x['name']}  {x['version']}  [{x['publisher']}]")
+
+    zs = sdata.get("zones")
+    if zs:
+        for zone, zname in ZONE_NAMES.items():
+            a("")
+            a(f"■ {zname}のサイト")
+            sites = [zone_site_label(e, sch) for e in zs["entries"]
+                     for sch, z in e["values"].items() if z == zone]
+            for x in sites or ["(なし)"]:
+                a(f"  {x}")
+            pol = [p["site"] for p in zs["policy"] if p["zone"] == str(zone)]
+            for x in pol:
+                a(f"  {x}  ※GPO配布")
+        if zs["flags"]:
+            a(f"  イントラネット判定: {zs['flags']}")
+
+    px = sdata.get("proxy")
+    if px:
+        a("")
+        a("■ プロキシ設定（ユーザー）")
+        for line in proxy_summary(px):
+            a(f"  {line}")
+        if px.get("policy"):
+            a(f"  ※ ポリシー設定あり: {px['policy']}")
+        a("  WinHTTP（システム）:")
+        for line in px.get("winhttp", "").splitlines():
+            if line.strip():
+                a(f"    {line.strip()}")
 
     if it.get("sticky"):
         a("")
@@ -1094,6 +1344,10 @@ def do_restore(opt, rep: Reporter, cancel: threading.Event) -> str:
                     rep.log(f"Wi-Fi 追加: {f}" if rc == 0 else f"⚠ Wi-Fi 追加失敗: {f}  {out[:200]}")
         if "env" in sel and it.get("env"):
             restore_env(rjson(P(it["env"])), old_prof, new_prof, rep)
+        if "zones" in sel and it.get("zones"):
+            restore_zones(rjson(P(it["zones"])), rep)
+        if "proxy" in sel and it.get("proxy"):
+            restore_proxy(rjson(P(it["proxy"])), rep)
         if "sticky" in sel and it.get("sticky"):
             restore_sticky(P(it["sticky"]["rel"]), rep)
         if "certs" in sel and it.get("certs"):
@@ -1295,6 +1549,8 @@ class App(tk.Tk):
         cb(sf, "wifi_key", "   └ パスワードを平文で含める（要管理者・取扱注意）")
         cb(sf, "env", "ユーザー環境変数")
         cb(sf, "certs", "個人証明書（PFX・パスワード保護）")
+        cb(sf, "zones", "ローカルイントラネット / 信頼済みサイトのサイト")
+        cb(sf, "proxy", "プロキシ設定")
         cb(sf, "apps", "インストール済みアプリ一覧（レポートのみ）")
 
         self.b_backup = ttk.Button(f, text="退避を開始", command=self._start_backup)
