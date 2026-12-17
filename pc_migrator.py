@@ -51,7 +51,7 @@ if IS_WIN:
     from ctypes import wintypes
 
 APP_NAME = "PC移行ツール"
-APP_VER = "1.1.0"
+APP_VER = "1.1.1"
 MANIFEST = "manifest.json"
 CHUNK = 4 * 1024 * 1024
 NO_WINDOW = 0x08000000 if IS_WIN else 0
@@ -498,6 +498,7 @@ LVM_GETITEMCOUNT = 0x1004
 LVM_SETITEMPOSITION32 = 0x1031
 LVM_GETITEMPOSITION = 0x1010
 LVM_GETITEMTEXTW = 0x1073
+LVM_GETITEMSPACING = 0x1033
 LVS_AUTOARRANGE = 0x0100
 DESKTOP_BAG = r"Software\Microsoft\Windows\Shell\Bags\1\Desktop"
 
@@ -533,6 +534,7 @@ class DesktopListView:
         u.GetClientRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
         u.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
         u.InvalidateRect.argtypes = [wintypes.HWND, ctypes.c_void_p, wintypes.BOOL]
+        u.ClientToScreen.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.POINT)]
         k.OpenProcess.restype = wintypes.HANDLE
         k.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
         k.VirtualAllocEx.restype = ctypes.c_void_p
@@ -601,6 +603,16 @@ class DesktopListView:
         self.u.GetClientRect(self.lv, ctypes.byref(r))
         return r.right - r.left, r.bottom - r.top
 
+    def spacing(self):
+        v = self.u.SendMessageW(self.lv, LVM_GETITEMSPACING, 0, 0)
+        return v & 0xFFFF, (v >> 16) & 0xFFFF
+
+    def origin(self):
+        """リストビューのクライアント座標 (0,0) のスクリーン座標"""
+        pt = wintypes.POINT(0, 0)
+        self.u.ClientToScreen(self.lv, ctypes.byref(pt))
+        return pt.x, pt.y
+
     def auto_arrange(self) -> bool:
         return bool(self.u.GetWindowLongW(self.lv, -16) & LVS_AUTOARRANGE)
 
@@ -635,15 +647,109 @@ def desktop_icon_size():
     return rv(v, "IconSize", None)
 
 
+def use_physical_pixels():
+    """このスレッドを Per-Monitor DPI 対応にし、エクスプローラーと同じ物理ピクセル座標で扱う"""
+    try:
+        f = ctypes.windll.user32.SetThreadDpiAwarenessContext
+        f.restype = ctypes.c_void_p
+        f.argtypes = [ctypes.c_void_p]
+        f(ctypes.c_void_p(-4))  # DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2
+    except Exception:  # noqa: BLE001
+        pass
+
+
+if IS_WIN:
+    class MONITORINFO(ctypes.Structure):
+        _fields_ = [("cbSize", wintypes.DWORD), ("rcMonitor", wintypes.RECT),
+                    ("rcWork", wintypes.RECT), ("dwFlags", wintypes.DWORD)]
+
+
+def monitors(origin):
+    """モニター一覧（作業領域をデスクトップのクライアント座標で）。主モニターが先頭、残りは左上から順"""
+    res = []
+    proto = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HMONITOR, wintypes.HDC,
+                               ctypes.POINTER(wintypes.RECT), wintypes.LPARAM)
+    gmi = ctypes.windll.user32.GetMonitorInfoW
+    gmi.argtypes = [wintypes.HMONITOR, ctypes.POINTER(MONITORINFO)]
+    ox, oy = origin
+
+    def cb(hmon, _hdc, _rc, _lp):
+        mi = MONITORINFO()
+        mi.cbSize = ctypes.sizeof(MONITORINFO)
+        if gmi(hmon, ctypes.byref(mi)):
+            w = mi.rcWork
+            res.append({"work": [w.left - ox, w.top - oy, w.right - ox, w.bottom - oy],
+                        "primary": bool(mi.dwFlags & 1)})
+        return True
+
+    ctypes.windll.user32.EnumDisplayMonitors(None, None, proto(cb), 0)
+    res.sort(key=lambda m: (not m["primary"], m["work"][0], m["work"][1]))
+    return res
+
+
+def monitor_of(mons, x, y):
+    for i, m in enumerate(mons):
+        l, t, r, b = m["work"]
+        if l <= x < r and t <= y < b:
+            return i
+    # 作業領域外（タスクバー上など）は一番近いモニター
+    def dist(m):
+        l, t, r, b = m["work"]
+        return max(l - x, 0, x - r) + max(t - y, 0, y - b)
+    return min(range(len(mons)), key=lambda i: dist(mons[i])) if mons else 0
+
+
+def icon_key(name: str) -> str:
+    n = name.strip().lower()
+    # Windows スポットライトの項目は OS のビルドで表示名が変わる
+    if n.startswith("この写真") or n.startswith("learn about this"):
+        return "__spotlight__"
+    return n
+
+
+def median(vals, default):
+    vals = sorted(vals)
+    return vals[len(vals) // 2] if vals else default
+
+
 def capture_desktop_icons(rep):
+    use_physical_pixels()
     with DesktopListView() as dv:
         w, h = dv.size()
-        icons = [{"name": n, "x": x, "y": y} for n, x, y in dv.items()]
-        data = {"width": w, "height": h, "auto_arrange": dv.auto_arrange(),
-                "icon_size": desktop_icon_size(), "icons": icons}
-    rep.log(f"デスクトップのアイコン配置: {len(icons)} 個（領域 {w}×{h}）")
+        cx, cy = dv.spacing()
+        mons = monitors(dv.origin())
+        icons = []
+        for n, x, y in dv.items():
+            mi = monitor_of(mons, x, y)
+            l, t = mons[mi]["work"][:2] if mons else (0, 0)
+            icons.append({"name": n, "x": x, "y": y, "mon": mi,
+                          "col": round((x - l) / cx) if cx else 0,
+                          "row": round((y - t) / cy) if cy else 0})
+        data = {"version": 2, "width": w, "height": h, "spacing": [cx, cy], "monitors": mons,
+                "auto_arrange": dv.auto_arrange(), "icon_size": desktop_icon_size(), "icons": icons}
+    rep.log(f"デスクトップのアイコン配置: {len(icons)} 個（モニター {len(mons)} 台、間隔 {cx}×{cy}）")
     if data["auto_arrange"]:
         rep.log("※ 旧PCは「アイコンの自動整列」がオンです（配置は Windows 任せ）")
+    return data
+
+
+def upgrade_layout(data):
+    """v1.1.0 で保存したデータ（座標のみ）から列・行を推定する"""
+    if data.get("version", 1) >= 2:
+        return data
+    icons = data.get("icons", [])
+
+    def step(vals):
+        u = sorted(set(vals))
+        d = [b - a for a, b in zip(u, u[1:]) if b - a > 10]
+        return min(d) if d else 0
+
+    cy = step([i["y"] for i in icons]) or 100
+    cx = step([i["x"] for i in icons]) or cy
+    for i in icons:
+        i.update(mon=0, col=round(i["x"] / cx), row=round(i["y"] / cy))
+    data.update(spacing=[cx, cy], monitors=[{"work": [0, 0, data.get("width", 0),
+                                                       data.get("height", 0)], "primary": True}])
     return data
 
 
@@ -669,7 +775,11 @@ def wait_desktop(timeout=30):
 
 
 def apply_desktop_icons(data, rep):
+    """旧PCの「モニター・列・行」を新PCのグリッドに当てはめて配置する。
+    画面サイズ・アイコン間隔・DPI・モニター台数が違っても並び順を保つ。"""
     rep.status("デスクトップのアイコン配置を適用中…")
+    use_physical_pixels()
+    data = upgrade_layout(data)
     if not wait_desktop():
         rep.log("⚠ デスクトップの準備ができないため、アイコン配置をスキップしました")
         return
@@ -678,33 +788,109 @@ def apply_desktop_icons(data, rep):
             rep.log("【要対応】新PCで「アイコンの自動整列」がオンのため配置を適用できません。"
                     "デスクトップを右クリック → 表示 → 自動整列をオフにして、この項目だけ再度復元してください")
             return
-        w, h = dv.size()
-        ow, oh = data.get("width") or w, data.get("height") or h
-        sx, sy = w / ow, h / oh
-        if (w, h) != (ow, oh):
-            rep.log(f"画面サイズが違うため位置を比率で換算します（{ow}×{oh} → {w}×{h}）")
-        saved = {}
+        ncx, ncy = dv.spacing()
+        mons = monitors(dv.origin()) or [{"work": [0, 0, *dv.size()], "primary": True}]
+        cur = dv.items()
+
+        # 新PCのグリッドの余白（アイコン左上と作業領域の差）を現在のアイコンから求める
+        ocx, ocy = data["spacing"]
+        rels = []
+        for _n, x, y in cur:
+            l, t = mons[monitor_of(mons, x, y)]["work"][:2]
+            rels.append(((x - l) % ncx, (y - t) % ncy))
+        # 現在のアイコンがなければ旧PCの余白を間隔の比率で換算
+        omons = data.get("monitors") or [{"work": [0, 0, 0, 0]}]
+        oxs, oys = [], []
         for ic in data.get("icons", []):
-            saved.setdefault(ic["name"].lower(), []).append(ic)
-        moved, missing = 0, []
-        names = [dv.text(i) for i in range(dv.count())]
-        for i, name in enumerate(names):
-            lst = saved.get(name.lower())
+            l, t = omons[min(ic.get("mon", 0), len(omons) - 1)]["work"][:2]
+            oxs.append((ic["x"] - l) % ocx)
+            oys.append((ic["y"] - t) % ocy)
+        mx = median([r[0] for r in rels], round(median(oxs, 0) * ncx / ocx))
+        my = median([r[1] for r in rels], round(median(oys, 0) * ncy / ocy))
+
+        def grid(mi):
+            l, t, r, b = mons[mi]["work"]
+            return max(1, (r - l - mx) // ncx), max(1, (b - t - my) // ncy)
+
+        def to_xy(mi, c, r):
+            l, t = mons[mi]["work"][:2]
+            return l + mx + c * ncx, t + my + r * ncy
+
+        old_mons = len(data.get("monitors") or [1])
+        if old_mons > len(mons):
+            rep.log(f"旧PCはモニター {old_mons} 台、新PCは {len(mons)} 台です。"
+                    "足りないモニターのアイコンは主モニターの空きに配置します")
+
+        saved = {}
+        for ic in sorted(data.get("icons", []), key=lambda i: (i.get("mon", 0), i["col"], i["row"])):
+            saved.setdefault(icon_key(ic["name"]), []).append(ic)
+
+        taken = set()
+        plan = {}      # 新PCのアイテム番号 → (モニター, 列, 行)
+        pending = []   # 希望位置に置けない（はみ出し・重複・モニターなし）もの
+        missing = []
+        others = []    # 旧PCになかった新PCのアイコン
+        for i, (name, x, y) in enumerate(cur):
+            lst = saved.get(icon_key(name))
             if not lst:
+                others.append((i, x, y))
                 continue
-            ic = lst.pop(0)  # 同名が複数ある場合は保存順に対応付け
-            dv.set_pos(i, round(ic["x"] * sx), round(ic["y"] * sy))
-            moved += 1
+            ic = lst.pop(0)
+            mi = ic.get("mon", 0)
+            c, r = ic["col"], ic["row"]
+            if mi >= len(mons):
+                pending.append((i, 0, 0, 0))
+                continue
+            cols, rows = grid(mi)
+            if 0 <= c < cols and 0 <= r < rows and (mi, c, r) not in taken:
+                plan[i] = (mi, c, r)
+                taken.add((mi, c, r))
+            else:
+                pending.append((i, mi, min(c, cols - 1), min(r, rows - 1)))
         for lst in saved.values():
             missing += [ic["name"] for ic in lst]
+
+        # 旧PCになかったアイコンは今の位置のまま。ただし配置先と重なる場合は退かす
+        for i, x, y in others:
+            mi = monitor_of(mons, x, y)
+            l, t = mons[mi]["work"][:2]
+            cell = (mi, round((x - l - mx) / ncx), round((y - t - my) / ncy))
+            if cell in taken:
+                pending.append((i, *cell))
+            else:
+                taken.add(cell)
+
+        def nearest_free(mi, c, r):
+            cols, rows = grid(mi)
+            best = None
+            for cc in range(cols):
+                for rr in range(rows):
+                    if (mi, cc, rr) in taken:
+                        continue
+                    d = (cc - c) ** 2 + (rr - r) ** 2
+                    if best is None or d < best[0]:
+                        best = (d, cc, rr)
+            return (mi, best[1], best[2]) if best else None
+
+        bumped = 0
+        for i, mi, c, r in pending:
+            cell = nearest_free(mi, c, r) or nearest_free(0, c, r)
+            if cell:
+                plan[i] = cell
+                taken.add(cell)
+                bumped += 1
+
+        for i, (mi, c, r) in plan.items():
+            dv.set_pos(i, *to_xy(mi, c, r))
         dv.redraw()
-    rep.log(f"デスクトップのアイコン配置: {moved} 個を移動")
+
+    rep.log(f"デスクトップのアイコン配置: {len(plan)} 個を配置"
+            f"（間隔 {ocx}×{ocy} → {ncx}×{ncy}、モニター {old_mons} → {len(mons)} 台）")
+    if bumped:
+        rep.log(f"※ 画面に収まらない・重なるアイコン {bumped} 個は近くの空きに配置しました")
     if missing:
         rep.log(f"※ 新PCのデスクトップにないため配置できなかったアイコン {len(missing)} 個: "
                 + "、".join(missing[:30]) + (" …" if len(missing) > 30 else ""))
-    cur, old = desktop_icon_size(), data.get("icon_size")
-    if old and cur and old != cur:
-        rep.log("※ アイコンの大きさが旧PCと違います（デスクトップ右クリック → 表示 で合わせると配置も揃います）")
     rep.log("※ 配置は通常のサインアウト・再起動時に Windows に保存されます（強制終了すると元に戻ることがあります）")
 
 
@@ -1437,10 +1623,10 @@ def write_backup_report(path, man, stats, cp: Copier, sdata):
     di = sdata.get("desktop_icons")
     if di:
         a("")
-        a(f"■ デスクトップのアイコン配置（{len(di['icons'])} 個、領域 {di['width']}×{di['height']}"
+        a(f"■ デスクトップのアイコン配置（{len(di['icons'])} 個、モニター {len(di.get('monitors', []))} 台"
           f"{'、自動整列オン' if di['auto_arrange'] else ''}）")
-        for ic in sorted(di["icons"], key=lambda c: (c["x"], c["y"])):
-            a(f"  ({ic['x']:>5}, {ic['y']:>5})  {ic['name']}")
+        for ic in sorted(di["icons"], key=lambda c: (c.get("mon", 0), c.get("col", 0), c.get("row", 0))):
+            a(f"  モニター{ic.get('mon', 0) + 1} {ic.get('col', 0) + 1}列{ic.get('row', 0) + 1}行  {ic['name']}")
 
     if it.get("certs"):
         a("")
