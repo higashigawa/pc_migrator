@@ -21,6 +21,7 @@ PC移行ツール  -  旧PCで「退避」、新PCで「復元」
     settings/certs/*     … 個人証明書（PFX はパスワード保護）
     settings/taskband.reg / files/Taskbar/ … タスクバーのピン留め
     files/StickyNotes/   … 付箋（plum.sqlite）
+    settings/desktop_icons.json … デスクトップのアイコン配置
     settings/zones.json / settings/proxy.json … インターネットオプションのサイト登録・プロキシ
 """
 from __future__ import annotations
@@ -50,7 +51,7 @@ if IS_WIN:
     from ctypes import wintypes
 
 APP_NAME = "PC移行ツール"
-APP_VER = "1.0.2"
+APP_VER = "1.1.0"
 MANIFEST = "manifest.json"
 CHUNK = 4 * 1024 * 1024
 NO_WINDOW = 0x08000000 if IS_WIN else 0
@@ -117,6 +118,7 @@ RESTORE_CATS = [
     ("sticky", "付箋（既存はバックアップして置換）"),
     ("certs", "個人証明書（PFX をインポート）"),
     ("taskbar", "タスクバーのピン留め（最後にエクスプローラーを再起動）"),
+    ("desktop_icons", "デスクトップのアイコン配置（最後に適用）"),
 ]
 
 POLICIES = [
@@ -489,6 +491,221 @@ def start_explorer():
         if rc == 0:
             return
     subprocess.Popen(["explorer.exe"])
+
+
+# ------------------------------------------------ デスクトップのアイコン配置
+LVM_GETITEMCOUNT = 0x1004
+LVM_SETITEMPOSITION32 = 0x1031
+LVM_GETITEMPOSITION = 0x1010
+LVM_GETITEMTEXTW = 0x1073
+LVS_AUTOARRANGE = 0x0100
+DESKTOP_BAG = r"Software\Microsoft\Windows\Shell\Bags\1\Desktop"
+
+if IS_WIN:
+    class LVITEMW(ctypes.Structure):
+        _fields_ = [("mask", wintypes.UINT), ("iItem", ctypes.c_int), ("iSubItem", ctypes.c_int),
+                    ("state", wintypes.UINT), ("stateMask", wintypes.UINT),
+                    ("pszText", ctypes.c_void_p), ("cchTextMax", ctypes.c_int),
+                    ("iImage", ctypes.c_int), ("lParam", ctypes.c_ssize_t),
+                    ("iIndent", ctypes.c_int), ("iGroupId", ctypes.c_int),
+                    ("cColumns", wintypes.UINT), ("puColumns", ctypes.c_void_p),
+                    ("piColFmt", ctypes.c_void_p), ("iGroup", ctypes.c_int)]
+
+
+class DesktopListView:
+    """エクスプローラーのデスクトップ（SysListView32）をプロセス越しに操作する。
+    アイコンの表示名と座標を読み書きする（DesktopOK と同じ方式）。"""
+    BUF = 4096
+
+    def __init__(self):
+        if ctypes.sizeof(ctypes.c_void_p) != 8 and os.environ.get("PROCESSOR_ARCHITEW6432"):
+            raise RuntimeError("64bit 版の Python / exe で実行してください（32bit ではデスクトップを操作できません）")
+        u, k = ctypes.windll.user32, ctypes.windll.kernel32
+        self.u, self.k = u, k
+        u.FindWindowW.restype = wintypes.HWND
+        u.FindWindowW.argtypes = [wintypes.LPCWSTR, wintypes.LPCWSTR]
+        u.FindWindowExW.restype = wintypes.HWND
+        u.FindWindowExW.argtypes = [wintypes.HWND, wintypes.HWND, wintypes.LPCWSTR, wintypes.LPCWSTR]
+        u.SendMessageW.restype = ctypes.c_ssize_t
+        u.SendMessageW.argtypes = [wintypes.HWND, wintypes.UINT, ctypes.c_size_t, ctypes.c_ssize_t]
+        u.GetWindowLongW.restype = ctypes.c_long
+        u.GetWindowLongW.argtypes = [wintypes.HWND, ctypes.c_int]
+        u.GetClientRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
+        u.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+        u.InvalidateRect.argtypes = [wintypes.HWND, ctypes.c_void_p, wintypes.BOOL]
+        k.OpenProcess.restype = wintypes.HANDLE
+        k.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        k.VirtualAllocEx.restype = ctypes.c_void_p
+        k.VirtualAllocEx.argtypes = [wintypes.HANDLE, ctypes.c_void_p, ctypes.c_size_t,
+                                     wintypes.DWORD, wintypes.DWORD]
+        k.VirtualFreeEx.argtypes = [wintypes.HANDLE, ctypes.c_void_p, ctypes.c_size_t, wintypes.DWORD]
+        k.ReadProcessMemory.argtypes = [wintypes.HANDLE, ctypes.c_void_p, ctypes.c_void_p,
+                                        ctypes.c_size_t, ctypes.POINTER(ctypes.c_size_t)]
+        k.WriteProcessMemory.argtypes = [wintypes.HANDLE, ctypes.c_void_p, ctypes.c_void_p,
+                                         ctypes.c_size_t, ctypes.POINTER(ctypes.c_size_t)]
+        k.CloseHandle.argtypes = [wintypes.HANDLE]
+
+        self.lv = self.find()
+        if not self.lv:
+            raise RuntimeError("デスクトップのアイコン領域が見つかりません")
+        pid = wintypes.DWORD()
+        u.GetWindowThreadProcessId(self.lv, ctypes.byref(pid))
+        self.proc = k.OpenProcess(0x0008 | 0x0010 | 0x0020 | 0x0400, False, pid.value)
+        if not self.proc:
+            raise RuntimeError("エクスプローラーのプロセスを開けません")
+        self.mem = k.VirtualAllocEx(self.proc, None, self.BUF, 0x3000, 0x04)
+        if not self.mem:
+            k.CloseHandle(self.proc)
+            raise RuntimeError("エクスプローラー内にメモリを確保できません")
+
+    def find(self):
+        u = self.u
+        defview = u.FindWindowExW(u.FindWindowW("Progman", None), None, "SHELLDLL_DefView", None)
+        w = None
+        while not defview:  # 壁紙スライドショー等では WorkerW の下にある
+            w = u.FindWindowExW(None, w, "WorkerW", None)
+            if not w:
+                return None
+            defview = u.FindWindowExW(w, None, "SHELLDLL_DefView", None)
+        return u.FindWindowExW(defview, None, "SysListView32", None)
+
+    def close(self):
+        if getattr(self, "mem", None):
+            self.k.VirtualFreeEx(self.proc, self.mem, 0, 0x8000)
+            self.mem = None
+        if getattr(self, "proc", None):
+            self.k.CloseHandle(self.proc)
+            self.proc = None
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        self.close()
+
+    def _write(self, off, data: bytes):
+        n = ctypes.c_size_t()
+        self.k.WriteProcessMemory(self.proc, self.mem + off, data, len(data), ctypes.byref(n))
+
+    def _read(self, off, size) -> bytes:
+        buf = ctypes.create_string_buffer(size)
+        n = ctypes.c_size_t()
+        self.k.ReadProcessMemory(self.proc, self.mem + off, buf, size, ctypes.byref(n))
+        return buf.raw[:n.value]
+
+    def count(self) -> int:
+        return self.u.SendMessageW(self.lv, LVM_GETITEMCOUNT, 0, 0)
+
+    def size(self):
+        r = wintypes.RECT()
+        self.u.GetClientRect(self.lv, ctypes.byref(r))
+        return r.right - r.left, r.bottom - r.top
+
+    def auto_arrange(self) -> bool:
+        return bool(self.u.GetWindowLongW(self.lv, -16) & LVS_AUTOARRANGE)
+
+    def text(self, i) -> str:
+        item = LVITEMW()
+        hdr = ctypes.sizeof(LVITEMW)
+        item.iSubItem = 0
+        item.pszText = self.mem + hdr
+        item.cchTextMax = (self.BUF - hdr) // 2 - 1
+        self._write(0, bytes(item))
+        n = self.u.SendMessageW(self.lv, LVM_GETITEMTEXTW, i, self.mem)
+        return self._read(hdr, n * 2).decode("utf-16-le", "replace")
+
+    def pos(self, i):
+        self.u.SendMessageW(self.lv, LVM_GETITEMPOSITION, i, self.mem)
+        pt = wintypes.POINT.from_buffer_copy(self._read(0, ctypes.sizeof(wintypes.POINT)))
+        return pt.x, pt.y
+
+    def set_pos(self, i, x, y):
+        self._write(0, bytes(wintypes.POINT(x, y)))
+        self.u.SendMessageW(self.lv, LVM_SETITEMPOSITION32, i, self.mem)
+
+    def items(self):
+        return [(self.text(i), *self.pos(i)) for i in range(self.count())]
+
+    def redraw(self):
+        self.u.InvalidateRect(self.lv, None, True)
+
+
+def desktop_icon_size():
+    v = reg_values(winreg.HKEY_CURRENT_USER, DESKTOP_BAG)
+    return rv(v, "IconSize", None)
+
+
+def capture_desktop_icons(rep):
+    with DesktopListView() as dv:
+        w, h = dv.size()
+        icons = [{"name": n, "x": x, "y": y} for n, x, y in dv.items()]
+        data = {"width": w, "height": h, "auto_arrange": dv.auto_arrange(),
+                "icon_size": desktop_icon_size(), "icons": icons}
+    rep.log(f"デスクトップのアイコン配置: {len(icons)} 個（領域 {w}×{h}）")
+    if data["auto_arrange"]:
+        rep.log("※ 旧PCは「アイコンの自動整列」がオンです（配置は Windows 任せ）")
+    return data
+
+
+def wait_desktop(timeout=30):
+    """デスクトップのアイコン数が落ち着くまで待つ（復元直後・エクスプローラー再起動後）"""
+    end = time.monotonic() + timeout
+    last, stable = -1, 0
+    while time.monotonic() < end:
+        try:
+            with DesktopListView() as dv:
+                n = dv.count()
+        except RuntimeError:
+            n = -1
+        if n >= 0 and n == last:
+            stable += 1
+            if stable >= 4:
+                return True
+        else:
+            stable = 0
+        last = n
+        time.sleep(0.5)
+    return False
+
+
+def apply_desktop_icons(data, rep):
+    rep.status("デスクトップのアイコン配置を適用中…")
+    if not wait_desktop():
+        rep.log("⚠ デスクトップの準備ができないため、アイコン配置をスキップしました")
+        return
+    with DesktopListView() as dv:
+        if dv.auto_arrange():
+            rep.log("【要対応】新PCで「アイコンの自動整列」がオンのため配置を適用できません。"
+                    "デスクトップを右クリック → 表示 → 自動整列をオフにして、この項目だけ再度復元してください")
+            return
+        w, h = dv.size()
+        ow, oh = data.get("width") or w, data.get("height") or h
+        sx, sy = w / ow, h / oh
+        if (w, h) != (ow, oh):
+            rep.log(f"画面サイズが違うため位置を比率で換算します（{ow}×{oh} → {w}×{h}）")
+        saved = {}
+        for ic in data.get("icons", []):
+            saved.setdefault(ic["name"].lower(), []).append(ic)
+        moved, missing = 0, []
+        names = [dv.text(i) for i in range(dv.count())]
+        for i, name in enumerate(names):
+            lst = saved.get(name.lower())
+            if not lst:
+                continue
+            ic = lst.pop(0)  # 同名が複数ある場合は保存順に対応付け
+            dv.set_pos(i, round(ic["x"] * sx), round(ic["y"] * sy))
+            moved += 1
+        for lst in saved.values():
+            missing += [ic["name"] for ic in lst]
+        dv.redraw()
+    rep.log(f"デスクトップのアイコン配置: {moved} 個を移動")
+    if missing:
+        rep.log(f"※ 新PCのデスクトップにないため配置できなかったアイコン {len(missing)} 個: "
+                + "、".join(missing[:30]) + (" …" if len(missing) > 30 else ""))
+    cur, old = desktop_icon_size(), data.get("icon_size")
+    if old and cur and old != cur:
+        rep.log("※ アイコンの大きさが旧PCと違います（デスクトップ右クリック → 表示 で合わせると配置も揃います）")
+    rep.log("※ 配置は通常のサインアウト・再起動時に Windows に保存されます（強制終了すると元に戻ることがあります）")
 
 
 def restore_taskbar(lnk_src, reg_file, rep):
@@ -1068,6 +1285,13 @@ def do_backup(opt, rep: Reporter, cancel: threading.Event) -> str:
             if not it["taskbar"]:
                 del it["taskbar"]
 
+        if opt["desktop_icons"]:
+            rep.status("デスクトップのアイコン配置を記録中…")
+            try:
+                save("desktop_icons", "settings/desktop_icons.json", capture_desktop_icons(rep))
+            except Exception as e:  # noqa: BLE001
+                rep.log(f"⚠ デスクトップのアイコン配置を取得できません: {e}")
+
         if opt["certs"]:
             rep.status("証明書をエクスポート中…")
             lst = export_certs(P("settings/certs"), opt["cert_pw"], rep)
@@ -1209,6 +1433,14 @@ def write_backup_report(path, man, stats, cp: Copier, sdata):
         if os.path.isdir(lnk):
             for f in sorted(os.listdir(lnk)):
                 a(f"  {os.path.splitext(f)[0]}")
+
+    di = sdata.get("desktop_icons")
+    if di:
+        a("")
+        a(f"■ デスクトップのアイコン配置（{len(di['icons'])} 個、領域 {di['width']}×{di['height']}"
+          f"{'、自動整列オン' if di['auto_arrange'] else ''}）")
+        for ic in sorted(di["icons"], key=lambda c: (c["x"], c["y"])):
+            a(f"  ({ic['x']:>5}, {ic['y']:>5})  {ic['name']}")
 
     if it.get("certs"):
         a("")
@@ -1356,6 +1588,11 @@ def do_restore(opt, rep: Reporter, cancel: threading.Event) -> str:
             tb = it["taskbar"]
             restore_taskbar(P(tb["lnk"]) if tb.get("lnk") else None,
                             P(tb["reg"]) if tb.get("reg") else None, rep)
+        if "desktop_icons" in sel and it.get("desktop_icons"):
+            try:
+                apply_desktop_icons(rjson(P(it["desktop_icons"])), rep)
+            except Exception as e:  # noqa: BLE001
+                rep.log(f"⚠ デスクトップのアイコン配置に失敗: {e}")
         completed = True
     finally:
         rep.log("-" * 40)
@@ -1540,6 +1777,7 @@ class App(tk.Tk):
         cb(af, "pst", "Outlook PST ファイル（OST は対象外）")
         cb(af, "sticky", "付箋（Sticky Notes）")
         cb(af, "taskbar", "タスクバーのピン留め")
+        cb(af, "desktop_icons", "デスクトップのアイコン配置")
 
         sf = ttk.LabelFrame(right, text="環境設定の棚卸し", padding=6)
         sf.pack(fill="x", pady=(6, 0))
@@ -1630,6 +1868,12 @@ class App(tk.Tk):
                 detail = f"（{len(val['profiles'])} 件）"
             elif key == "certs":
                 detail = f"（{len(val['list'])} 件）"
+            elif key == "desktop_icons":
+                try:
+                    n = len(rjson(os.path.join(self.src.get().strip(), *val.split("/")))["icons"])
+                    detail = f"（{n} 個）"
+                except (OSError, ValueError, KeyError):
+                    pass
             elif isinstance(val, list):
                 detail = f"（{len(val)} 件）"
             v = tk.BooleanVar(value=True)
