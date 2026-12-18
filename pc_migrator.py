@@ -22,6 +22,9 @@ PC移行ツール  -  旧PCで「退避」、新PCで「復元」
     settings/taskband.reg / files/Taskbar/ … タスクバーのピン留め
     files/StickyNotes/   … 付箋（plum.sqlite）
     settings/desktop_icons.json … デスクトップのアイコン配置
+    settings/winget.json … winget のアプリ一覧（新PCで一括インストール）
+    files/IME/UserDict/  … Microsoft IME ユーザー辞書
+    verify.txt           … コピー後の検証結果
     settings/zones.json / settings/proxy.json … インターネットオプションのサイト登録・プロキシ
 """
 from __future__ import annotations
@@ -29,6 +32,7 @@ from __future__ import annotations
 import base64
 import ctypes
 import datetime as dt
+import hashlib
 import json
 import os
 import queue
@@ -51,7 +55,7 @@ if IS_WIN:
     from ctypes import wintypes
 
 APP_NAME = "PC移行ツール"
-APP_VER = "1.1.1"
+APP_VER = "1.2.0"
 MANIFEST = "manifest.json"
 CHUNK = 4 * 1024 * 1024
 NO_WINDOW = 0x08000000 if IS_WIN else 0
@@ -97,6 +101,11 @@ ZONE_NAMES = {1: "ローカルイントラネット", 2: "信頼済みサイト"
 ZONE_FLAGS = ("IntranetName", "UNCAsIntranet", "AutoDetect", "ProxyBypass")
 PROXY_VALUES = ("ProxyEnable", "ProxyServer", "ProxyOverride", "AutoConfigURL")
 
+IME_DICT_DIR = r"%APPDATA%\Microsoft\IME\15.0\IMEJP\UserDict"
+IME_DICT_FILE = "imjp15cu.dic"
+IME_TOOL = r"%SystemRoot%\System32\IME\IMEJP\IMJPDCT.EXE"
+GOOGLE_IME_DICT = r"%USERPROFILE%\AppData\LocalLow\Google\Google Japanese Input\user_dictionary.db"
+
 CHROMIUM = [
     ("Chrome", r"%LOCALAPPDATA%\Google\Chrome\User Data", "chrome.exe"),
     ("Edge", r"%LOCALAPPDATA%\Microsoft\Edge\User Data", "msedge.exe"),
@@ -118,6 +127,8 @@ RESTORE_CATS = [
     ("sticky", "付箋（既存はバックアップして置換）"),
     ("certs", "個人証明書（PFX をインポート）"),
     ("taskbar", "タスクバーのピン留め（最後にエクスプローラーを再起動）"),
+    ("ime", "IME ユーザー辞書（ユーザー辞書ツールで取り込み）"),
+    ("winget", "アプリの一括インストール（winget・時間がかかります）"),
     ("desktop_icons", "デスクトップのアイコン配置（最後に適用）"),
 ]
 
@@ -491,6 +502,89 @@ def start_explorer():
         if rc == 0:
             return
     subprocess.Popen(["explorer.exe"])
+
+
+# ---------------------------------------------------------------- winget
+ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
+
+
+def winget_lines(text: str) -> list[str]:
+    """winget の出力からスピナー・進捗バーを除いた行"""
+    out = []
+    for line in ANSI_RE.sub("", text).replace("\r", "\n").split("\n"):
+        t = line.strip()
+        if not t or set(t) <= set("-\\|/ █▒░"):
+            continue
+        if re.match(r"^[█▒░\s]+", t) and re.search(r"(KB|MB|GB|%)\s*$", t):
+            continue
+        if not out or out[-1] != t:
+            out.append(t)
+    return out
+
+
+def winget_ok() -> bool:
+    rc, _ = run_cmd(["winget", "--version"], timeout=60)
+    return rc == 0
+
+
+def winget_packages(data) -> list:
+    res = []
+    for src in data.get("Sources", []):
+        name = src.get("SourceDetails", {}).get("Name", "")
+        for p in src.get("Packages", []):
+            res.append({"id": p.get("PackageIdentifier", ""), "source": name})
+    return res
+
+
+def winget_export(path, rep):
+    if not winget_ok():
+        rep.log("⚠ winget が使えないためアプリ一覧の書き出しをスキップ（Microsoft Store の「アプリ インストーラー」を更新）")
+        return None
+    rc, out = run_cmd(["winget", "export", "-o", path, "--accept-source-agreements",
+                       "--disable-interactivity"], timeout=900)
+    try:
+        pkgs = winget_packages(rjson(path))
+    except (OSError, ValueError):
+        rep.log(f"⚠ winget export に失敗: {' / '.join(winget_lines(out))[:300]}")
+        return None
+    msgs = winget_lines(out)
+    rep.log(f"winget: {len(pkgs)} 個のアプリを書き出し")
+    return {"rel": "settings/winget.json", "packages": pkgs, "messages": msgs}
+
+
+def winget_import(src_json, ids, out_json, rep, cancel):
+    rep.status("winget でアプリをインストール中…（時間がかかります）")
+    if not winget_ok():
+        rep.log("【要対応】winget が使えません。Microsoft Store で「アプリ インストーラー」を更新して、"
+                "アプリの一括インストールだけ再度復元してください")
+        return
+    data = rjson(src_json)
+    want = set(ids)
+    for src in data.get("Sources", []):
+        src["Packages"] = [p for p in src.get("Packages", []) if p.get("PackageIdentifier") in want]
+    data["Sources"] = [s_ for s_ in data.get("Sources", []) if s_["Packages"]]
+    wjson(out_json, data)
+    rep.log(f"winget: {len(want)} 個のアプリをインストールします（インストール済みのものは自動でスキップ）")
+    proc = subprocess.Popen(
+        ["winget", "import", "-i", out_json, "--accept-package-agreements",
+         "--accept-source-agreements", "--ignore-unavailable", "--ignore-versions",
+         "--disable-interactivity"],
+        stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+        creationflags=NO_WINDOW)
+    try:
+        for raw in iter(proc.stdout.readline, b""):
+            if cancel.is_set():
+                proc.terminate()
+                raise Cancelled()
+            for line in winget_lines(dec(raw)):
+                rep.log("  winget: " + line)
+                rep.status("winget: " + line[:80])
+        rc = proc.wait()
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+    rep.log(f"winget: 完了（終了コード {rc}）" if rc == 0 else
+            f"⚠ winget: 一部失敗の可能性（終了コード {rc}）。ログで失敗したアプリを確認してください")
 
 
 # ------------------------------------------------ デスクトップのアイコン配置
@@ -1135,6 +1229,55 @@ class Reporter:
         self.q.put(("prog", done, total))
 
 
+def file_hash(path) -> str:
+    h = hashlib.sha256()
+    try:
+        with open(lp(path), "rb") as f:
+            while True:
+                b = f.read(CHUNK)
+                if not b:
+                    break
+                h.update(b)
+    except OSError as e:
+        return f"error:{e}"
+    return h.hexdigest()
+
+
+def write_verify(path, results, use_hash):
+    ng = sum(len(r["problems"]) for r in results)
+    L = [f"{APP_NAME} 検証結果 (v{APP_VER})  {dt.datetime.now():%Y-%m-%d %H:%M:%S}",
+         f"照合方法: 有無・サイズ{'・SHA-256' if use_hash else ''}",
+         f"結果: {'OK' if ng == 0 else f'NG {ng} 件'}", "=" * 64]
+    for r in results:
+        st = "OK" if not r["problems"] else f"NG {len(r['problems'])} 件"
+        L.append(f"{r['label']}: {r['files']:,} ファイル / フォルダ {r['dirs']:,} / "
+                 f"{fmt_size(r['bytes'])}  … {st}"
+                 + (f"（既存を保持 {len(r['kept'])} 件）" if r["kept"] else ""))
+    for r in results:
+        if r["problems"] or r["kept"]:
+            L += ["", f"■ {r['label']}"]
+            L += [f"  {x}" for x in r["problems"]]
+            L += [f"  {x}" for x in r["kept"][:500]]
+            if len(r["kept"]) > 500:
+                L.append(f"  … ほか {len(r['kept']) - 500} 件")
+    write_text(path, L)
+    return ng
+
+
+def run_verify(cp, rep, jobs, use_hash):
+    """jobs: (label, src, dst, kind, policy)"""
+    results = []
+    for label, src, dst, kind, policy in jobs:
+        r = cp.verify(label, src, dst, kind, use_hash, policy)
+        results.append(r)
+        rep.log(f"検証: {label}  {r['files']:,} ファイル / フォルダ {r['dirs']:,}  … "
+                + ("OK" if not r["problems"] else f"NG {len(r['problems'])} 件")
+                + (f"（既存を保持 {len(r['kept'])} 件）" if r["kept"] else ""))
+        for x in r["problems"][:10]:
+            rep.log(f"    {x}")
+    return results
+
+
 class Copier:
     def __init__(self, rep: Reporter, cancel: threading.Event, skip_cloud=False):
         self.rep, self.cancel, self.skip_cloud = rep, cancel, skip_cloud
@@ -1264,6 +1407,53 @@ class Copier:
             self.errors.append(f"[コピー失敗] {src}: {e.strerror or e}")
             return False
 
+    def verify(self, label, src, dst, kind, use_hash=False, policy="always"):
+        """コピー元とコピー先を照合（ファイルの有無・サイズ・必要ならハッシュ、フォルダの有無）"""
+        res = {"label": label, "files": 0, "bytes": 0, "dirs": 0,
+               "problems": [], "kept": []}
+        t0 = 0.0
+
+        def tick():
+            nonlocal t0
+            t = time.monotonic()
+            if t - t0 > 0.3:
+                t0 = t
+                self.rep.status(f"検証中: {label}  {res['files']:,} ファイル")
+
+        if kind == "file":
+            try:
+                pairs = [(src, os.stat(lp(src)), dst)]
+            except OSError:
+                pairs = []
+            dirs = []
+        else:
+            dirs = []
+            pairs = ((f, st, os.path.join(dst, os.path.relpath(f, src)))
+                     for f, st, cloud in self.walk(src, False, dirs)
+                     if not (cloud and self.skip_cloud))
+        for f, st, d in pairs:
+            self.check()
+            res["files"] += 1
+            res["bytes"] += st.st_size
+            tick()
+            rel = os.path.relpath(f, src) if kind == "dir" else os.path.basename(f)
+            try:
+                ds = os.stat(lp(d))
+            except OSError:
+                res["problems"].append(f"[なし] {rel}")
+                continue
+            kept = policy != "always" and abs(ds.st_mtime - st.st_mtime) > 2
+            if ds.st_size != st.st_size:
+                (res["kept"] if kept else res["problems"]).append(
+                    f"[{'既存を保持' if kept else 'サイズ違い'}] {rel}  (元 {st.st_size:,} / 先 {ds.st_size:,})")
+            elif use_hash and not kept and file_hash(f) != file_hash(d):
+                res["problems"].append(f"[内容違い] {rel}")
+        for dd in dirs:
+            res["dirs"] += 1
+            if not os.path.isdir(lp(os.path.join(dst, os.path.relpath(dd, src)))):
+                res["problems"].append(f"[フォルダなし] {os.path.relpath(dd, src)}")
+        return res
+
     def copy_tree(self, src, dst, policy="always"):
         n = b = 0
         dirs: list[str] = []
@@ -1349,6 +1539,17 @@ def do_backup(opt, rep: Reporter, cancel: threading.Event) -> str:
         if os.path.isdir(sig):
             it["outlook_signatures"] = {"rel": "files/Outlook/Signatures"}
             jobs.append(("Outlook 署名", sig, "files/Outlook/Signatures", "dir"))
+
+    if opt["ime"]:
+        d = os.path.expandvars(IME_DICT_DIR)
+        if os.path.isfile(os.path.join(d, IME_DICT_FILE)):
+            it["ime"] = {"rel": "files/IME/UserDict"}
+            jobs.append(("IME ユーザー辞書", d, "files/IME/UserDict", "dir"))
+        else:
+            rep.log("IME ユーザー辞書: なし")
+        if os.path.isfile(os.path.expandvars(GOOGLE_IME_DICT)):
+            it["google_ime"] = True
+            rep.log("※ Google 日本語入力のユーザー辞書があります（このツールでは未対応）")
 
     if opt["pst"]:
         docs = shell_folder("Personal", "Documents")
@@ -1440,6 +1641,12 @@ def do_backup(opt, rep: Reporter, cancel: threading.Event) -> str:
             save("env", "settings/env.json", ev)
             rep.log(f"ユーザー環境変数: {len(ev)} 件")
 
+        if opt["winget"]:
+            rep.status("winget でアプリ一覧を書き出し中…")
+            wg = winget_export(P("settings/winget.json"), rep)
+            if wg:
+                it["winget"] = wg
+
         if opt["apps"]:
             apps = installed_apps()
             save("apps", "settings/apps.json", apps)
@@ -1495,6 +1702,13 @@ def do_backup(opt, rep: Reporter, cancel: threading.Event) -> str:
             stats.append((label, n, b))
             rep.log(f"完了: {label}  {n:,} ファイル / {fmt_size(b)}")
         cp.tick(force=True)
+        if opt["verify"] and jobs:
+            rep.log("-" * 40)
+            vres = run_verify(cp, rep, [(lab, src, P(rel), kind, "always") for lab, src, rel, kind in jobs],
+                              opt["hash"])
+            ng = write_verify(P("verify.txt"), vres, opt["hash"])
+            man["verify"] = {"ng": ng, "hash": opt["hash"]}
+            rep.log("検証結果: すべて一致" if ng == 0 else f"⚠ 検証結果: 不一致 {ng} 件（verify.txt を確認）")
         completed = True
     finally:
         if not completed:
@@ -1508,8 +1722,10 @@ def do_backup(opt, rep: Reporter, cancel: threading.Event) -> str:
         except OSError as e:
             rep.log(f"⚠ レポート書き込み失敗: {e}")
 
+    v = man.get("verify")
+    vtxt = "" if not v else ("\n検証: すべて一致" if v["ng"] == 0 else f"\n検証: ⚠ 不一致 {v['ng']} 件（verify.txt）")
     return (f"退避が完了しました。\n\n{cp.files:,} ファイル / {fmt_size(cp.done)}\n"
-            f"エラー: {len(cp.errors)} 件\n\n保存先:\n{root}")
+            f"エラー: {len(cp.errors)} 件{vtxt}\n\n保存先:\n{root}")
 
 
 def write_backup_report(path, man, stats, cp: Copier, sdata):
@@ -1536,6 +1752,28 @@ def write_backup_report(path, man, stats, cp: Copier, sdata):
     a("  ※ ジャンクション（ドキュメント内の My Music 等）はリンクのため対象外")
     if cp.cloud:
         a(f"  ※ クラウドのみ（未ダウンロード）のファイル {cp.cloud:,} 件は除外")
+
+    v = man.get("verify")
+    if v:
+        a(f"  ※ コピー後の検証（{'有無・サイズ・SHA-256' if v['hash'] else '有無・サイズ'}）: "
+          + ("すべて一致" if v["ng"] == 0 else f"不一致 {v['ng']} 件 → verify.txt"))
+
+    if it.get("ime"):
+        a("")
+        a("■ IME ユーザー辞書: 退避済み（新PCでユーザー辞書ツールから取り込み）")
+    if it.get("google_ime"):
+        a("  ※ Google 日本語入力のユーザー辞書あり → Google 日本語入力の辞書ツールでエクスポートして移行")
+
+    if it.get("winget"):
+        wg = it["winget"]
+        a("")
+        a(f"■ winget で再インストールできるアプリ（{len(wg['packages'])} 個）")
+        for p in wg["packages"]:
+            a(f"  {p['id']}  [{p['source']}]")
+        if wg["messages"]:
+            a("  winget のメッセージ（どのソースにもないアプリ = 手動インストールが必要）:")
+            for m_ in wg["messages"]:
+                a(f"    {m_}")
 
     if it.get("pst"):
         a("")
@@ -1707,6 +1945,14 @@ def do_restore(opt, rep: Reporter, cancel: threading.Event) -> str:
             notes.append("Firefox: ブックマーク → ブックマークを管理 → インポートとバックアップ → 復元 → "
                          f"ファイルを選択 で {fallback}\\Firefox 内の .jsonlz4 を指定")
 
+    if "ime" in sel and it.get("ime"):
+        d = os.path.join(fallback, "IME辞書")
+        jobs.append(("IME ユーザー辞書", P(it["ime"]["rel"]), d, "dir", "always"))
+        dic = os.path.join(d, IME_DICT_FILE)
+        notes.append("IME: タスクバーの「あ」を右クリック → 単語の追加 → ユーザー辞書ツール → "
+                     f"ツール → 「Microsoft IME 辞書からの登録」で {dic} を選択")
+        opt["post_ime"] = dic
+
     if "outlook_signatures" in sel and it.get("outlook_signatures"):
         jobs.append(("Outlook 署名", P(it["outlook_signatures"]["rel"]),
                      os.path.expandvars(r"%APPDATA%\Microsoft\Signatures"), "dir", pol))
@@ -1728,6 +1974,7 @@ def do_restore(opt, rep: Reporter, cancel: threading.Event) -> str:
 
     cp = Copier(rep, cancel)
     completed = False
+    vng = None
     try:
         rep.status("サイズを計算中…")
         sizes = [cp.measure(src, kind) for _l, src, _d, kind, _p in jobs]
@@ -1747,6 +1994,12 @@ def do_restore(opt, rep: Reporter, cancel: threading.Event) -> str:
                 ok = cp.copy_file(src, dst, policy=policy)
                 rep.log(f"{'完了' if ok else 'スキップ'}: {label}  → {dst}")
         cp.tick(force=True)
+        if opt.get("verify") and jobs:
+            rep.log("-" * 40)
+            vres = run_verify(cp, rep, jobs, opt.get("hash"))
+            vfile = os.path.join(root, f"verify_restore_{now_stamp()}.txt")
+            vng = write_verify(vfile, vres, opt.get("hash"))
+            rep.log("検証結果: すべて一致" if vng == 0 else f"⚠ 検証結果: 不一致 {vng} 件（{vfile}）")
 
         if "printers" in sel and it.get("printers"):
             restore_printers(rjson(P(it["printers"])), rep)
@@ -1770,6 +2023,9 @@ def do_restore(opt, rep: Reporter, cancel: threading.Event) -> str:
             restore_sticky(P(it["sticky"]["rel"]), rep)
         if "certs" in sel and it.get("certs"):
             import_certs(P(it["certs"]["rel"]), it["certs"]["list"], opt.get("cert_pw", ""), rep)
+        if "winget" in sel and it.get("winget") and opt.get("winget_ids"):
+            winget_import(P(it["winget"]["rel"]), opt["winget_ids"],
+                          os.path.join(root, f"winget_selected_{now_stamp()}.json"), rep, cancel)
         if "taskbar" in sel and it.get("taskbar"):
             tb = it["taskbar"]
             restore_taskbar(P(tb["lnk"]) if tb.get("lnk") else None,
@@ -1793,8 +2049,9 @@ def do_restore(opt, rep: Reporter, cancel: threading.Event) -> str:
         except OSError:
             pass
 
+    vtxt = "" if vng is None else ("\n検証: すべて一致" if vng == 0 else f"\n検証: ⚠ 不一致 {vng} 件")
     return (f"復元が完了しました。\n\nコピー {cp.files:,} / スキップ {cp.skipped:,} / "
-            f"エラー {len(cp.errors)}\n\n手動対応はログと report.txt を確認してください。")
+            f"エラー {len(cp.errors)}{vtxt}\n\n手動対応はログと report.txt を確認してください。")
 
 
 def restore_printers(data, rep: Reporter):
@@ -1964,6 +2221,7 @@ class App(tk.Tk):
         cb(af, "sticky", "付箋（Sticky Notes）")
         cb(af, "taskbar", "タスクバーのピン留め")
         cb(af, "desktop_icons", "デスクトップのアイコン配置")
+        cb(af, "ime", "IME ユーザー辞書（Microsoft IME）")
 
         sf = ttk.LabelFrame(right, text="環境設定の棚卸し", padding=6)
         sf.pack(fill="x", pady=(6, 0))
@@ -1976,9 +2234,17 @@ class App(tk.Tk):
         cb(sf, "zones", "ローカルイントラネット / 信頼済みサイトのサイト")
         cb(sf, "proxy", "プロキシ設定")
         cb(sf, "apps", "インストール済みアプリ一覧（レポートのみ）")
+        cb(sf, "winget", "winget のアプリ一覧（新PCで一括インストール）")
 
-        self.b_backup = ttk.Button(f, text="退避を開始", command=self._start_backup)
-        self.b_backup.pack(anchor="e", pady=(8, 0))
+        brow = ttk.Frame(f)
+        brow.pack(fill="x", pady=(8, 0))
+        self.bvfy = tk.BooleanVar(value=True)
+        self.bhash = tk.BooleanVar(value=False)
+        ttk.Checkbutton(brow, text="コピー後に検証する", variable=self.bvfy).pack(side="left")
+        ttk.Checkbutton(brow, text="ハッシュ（SHA-256）でも照合（時間がかかる）",
+                        variable=self.bhash).pack(side="left", padx=(12, 0))
+        self.b_backup = ttk.Button(brow, text="退避を開始", command=self._start_backup)
+        self.b_backup.pack(side="right")
 
     def _build_restore(self, f):
         self.nb.add(f, text="  復元（新PC）  ")
@@ -2004,6 +2270,13 @@ class App(tk.Tk):
         self.policy.pack(side="left", padx=4)
         self.b_restore = ttk.Button(prow, text="復元を開始", command=self._start_restore)
         self.b_restore.pack(side="right")
+        vrow = ttk.Frame(f)
+        vrow.pack(fill="x", pady=(6, 0))
+        self.rvfy = tk.BooleanVar(value=True)
+        self.rhash = tk.BooleanVar(value=False)
+        ttk.Checkbutton(vrow, text="コピー後に検証する", variable=self.rvfy).pack(side="left")
+        ttk.Checkbutton(vrow, text="ハッシュ（SHA-256）でも照合（時間がかかる）",
+                        variable=self.rhash).pack(side="left", padx=(12, 0))
 
     # ---------- handlers
     def _pick_dest(self):
@@ -2054,6 +2327,8 @@ class App(tk.Tk):
                 detail = f"（{len(val['profiles'])} 件）"
             elif key == "certs":
                 detail = f"（{len(val['list'])} 件）"
+            elif key == "winget":
+                detail = f"（{len(val['packages'])} 個・実行前に選択）"
             elif key == "desktop_icons":
                 try:
                     n = len(rjson(os.path.join(self.src.get().strip(), *val.split("/")))["icons"])
@@ -2088,6 +2363,7 @@ class App(tk.Tk):
             **o,
         }
         opt["wifi_key"] = o["wifi"] and o["wifi_key"]
+        opt["verify"], opt["hash"] = self.bvfy.get(), self.bvfy.get() and self.bhash.get()
         if opt["certs"]:
             pw = self._ask_pw("PFX を保護するパスワードを入力してください（復元時に必要）", confirm=True)
             if pw is None:
@@ -2118,7 +2394,15 @@ class App(tk.Tk):
                                                  f"（{os.environ.get('USERNAME')}）が異なります。\n続行しますか？"):
                 return
         opt = {"src": self.src.get().strip(), "manifest": man, "cats": cats,
-               "policy": POLICIES[self.policy.current()][0]}
+               "policy": POLICIES[self.policy.current()][0],
+               "verify": self.rvfy.get(), "hash": self.rvfy.get() and self.rhash.get()}
+        if "winget" in cats:
+            ids = self._pick_winget(man["items"]["winget"]["packages"])
+            if ids is None:
+                return
+            opt["winget_ids"] = ids
+            if not ids:
+                cats.remove("winget")
         if "certs" in cats and any(c.get("result") == "pfx" for c in man["items"]["certs"]["list"]):
             pw = self._ask_pw("退避時に設定した PFX のパスワードを入力してください")
             if pw is None:
@@ -2128,6 +2412,49 @@ class App(tk.Tk):
                 APP_NAME, "タスクバーの復元時にエクスプローラーを再起動します。\n開いているフォルダは閉じられます。"):
             return
         self._run(do_restore, opt)
+
+    def _pick_winget(self, pkgs):
+        """インストールするアプリを選ぶ。キャンセルは None"""
+        dlg = tk.Toplevel(self)
+        dlg.title("winget でインストールするアプリ")
+        dlg.geometry("560x520")
+        dlg.transient(self)
+        dlg.grab_set()
+        ttk.Label(dlg, text="インストールするアプリを選んでください（Ctrl / Shift で複数選択）。\n"
+                            "新PCにインストール済みのものは自動でスキップされます。",
+                  padding=8).pack(fill="x")
+        fr = ttk.Frame(dlg, padding=(8, 0))
+        fr.pack(fill="both", expand=True)
+        lb = tk.Listbox(fr, selectmode="extended", activestyle="none")
+        sb = ttk.Scrollbar(fr, command=lb.yview)
+        lb.config(yscrollcommand=sb.set)
+        lb.pack(side="left", fill="both", expand=True)
+        sb.pack(side="left", fill="y")
+        for p in pkgs:
+            lb.insert("end", f"{p['id']}    [{p['source']}]")
+        lb.select_set(0, "end")
+        cnt = ttk.Label(dlg)
+        cnt.pack(anchor="w", padx=8)
+
+        def upd(_e=None):
+            cnt.config(text=f"{len(lb.curselection())} / {len(pkgs)} 個を選択中")
+
+        lb.bind("<<ListboxSelect>>", upd)
+        upd()
+        result = {"ids": None}
+        br = ttk.Frame(dlg, padding=8)
+        br.pack(fill="x")
+        ttk.Button(br, text="すべて選択", command=lambda: (lb.select_set(0, "end"), upd())).pack(side="left")
+        ttk.Button(br, text="すべて解除", command=lambda: (lb.select_clear(0, "end"), upd())).pack(side="left", padx=4)
+
+        def ok():
+            result["ids"] = [pkgs[i]["id"] for i in lb.curselection()]
+            dlg.destroy()
+
+        ttk.Button(br, text="キャンセル", command=dlg.destroy).pack(side="right")
+        ttk.Button(br, text="OK", command=ok).pack(side="right", padx=4)
+        self.wait_window(dlg)
+        return result["ids"]
 
     def _ask_pw(self, prompt, confirm=False):
         while True:
@@ -2153,7 +2480,7 @@ class App(tk.Tk):
         def target():
             try:
                 msg = fn(opt, rep, self.cancel)
-                self.q.put(("done", True, msg))
+                self.q.put(("done", True, msg, opt))
             except Cancelled:
                 rep.log("中止しました")
                 self.q.put(("done", False, "中止しました。"))
@@ -2192,6 +2519,13 @@ class App(tk.Tk):
                     self._set_busy(False)
                     self.stat.config(text="完了" if m[1] else "停止")
                     (messagebox.showinfo if m[1] else messagebox.showwarning)(APP_NAME, m[2])
+                    post = m[3].get("post_ime") if len(m) > 3 else None
+                    tool = os.path.expandvars(IME_TOOL)
+                    if post and os.path.isfile(post) and os.path.isfile(tool) and messagebox.askyesno(
+                            APP_NAME, "IME のユーザー辞書ツールを開きますか？\n\n"
+                                      "ツール → 「Microsoft IME 辞書からの登録」で次のファイルを選ぶと、"
+                                      f"旧PCの単語が追加されます。\n\n{post}"):
+                        subprocess.Popen([tool])
         except queue.Empty:
             pass
         self.after(100, self._poll)
